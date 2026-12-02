@@ -11,7 +11,7 @@ MYMODCFG(local.gangcar, GangCar, 1.0, user)
 // ETAPA 1 = so detecta (seguidores a pe, carros por perto) e mostra mensagem
 // ETAPA 2 = + manda os seguidores entrarem em carros (o seu, ou roubar outros)
 // ETAPA 3 = + o carro roubado segue o seu carro
-#define STAGE             1
+#define STAGE             2
 #define SCAN_MS           1200
 #define GRACE_MS          2500
 #define STEAL_RADIUS      45.0f
