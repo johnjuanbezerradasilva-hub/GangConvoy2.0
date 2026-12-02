@@ -1,0 +1,19 @@
+name: Build
+on: [workflow_dispatch, push]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pegar headers do AML
+        run: |
+          git clone --depth 1 https://github.com/RusJJ/AndroidModLoader aml_src
+          H=$(find aml_src -name amlmod.h | head -n 1)
+          test -n "$H"
+          cp -r "$(dirname "$H")" jni/mod
+      - name: Compilar
+        run: $ANDROID_NDK_LATEST_HOME/ndk-build NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=jni/Android.mk NDK_APPLICATION_MK=jni/Application.mk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GangCar
+          path: libs/armeabi-v7a/*.so
