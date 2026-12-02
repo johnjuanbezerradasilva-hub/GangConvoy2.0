@@ -2,12 +2,11 @@
 #include <mod/logger.h>
 #include <mod/config.h>
 #include <stdint.h>
-#include <math.h>
 
 MYMODCFG(local.squadcarsteal, SquadCarSteal, 1.0, user)
 
 #define MAX_MEMBERS    7
-#define SCAN_MS        600
+#define SCAN_MS        500
 #define WAIT_FULL_MS   2500
 #define ORDER_CD_MS    5000
 #define STEAL_RADIUS   45.0f
@@ -41,6 +40,7 @@ static uint8_t **g_pedPool = nullptr, **g_vehPool = nullptr;
 
 static void* g_lastPlayer = nullptr;
 static uint32_t g_lastScan = 0, g_inCarSince = 0;
+static bool g_allowLeave = true;
 
 struct Track { int pedRef, targetVehRef; uint32_t stealMs, followMs, leaveMs; CVector lastDst; };
 static Track g_tr[MAX_MEMBERS];
@@ -73,7 +73,7 @@ static Track* FindTrack(int ref) {
     return &g_tr[0];
 }
 static void ResetAll() {
-    g_inCarSince = 0;
+    g_inCarSince = 0; g_allowLeave = true;
     for(int i = 0; i < MAX_MEMBERS; ++i) g_tr[i] = {0, 0, 0, 0, 0, {0,0,0}};
 }
 static bool IsReservedVeh(int vRef, uint32_t now) {
@@ -101,6 +101,16 @@ static uint8_t* FindNearestCarToSteal(const float* refPos, uint8_t* pVeh, uint32
     return best;
 }
 
+DECL_HOOK(void*, LeaveCar_CreateFirstSubTask, void* self, void* ped)
+{
+    if(!g_allowLeave && g_lastPlayer && ped && ped != g_lastPlayer && IsAlive(ped) && InGroup(ped)) {
+        uint8_t* pVeh = Veh(g_lastPlayer);
+        uint8_t* fVeh = Veh(ped);
+        if(pVeh && fVeh && fVeh != pVeh) return nullptr;
+    }
+    return LeaveCar_CreateFirstSubTask(self, ped);
+}
+
 DECL_HOOKv(PlayerPed_ProcessControl, void* self)
 {
     PlayerPed_ProcessControl(self);
@@ -121,10 +131,10 @@ DECL_HOOKv(PlayerPed_ProcessControl, void* self)
         if(p == self || !IsAlive(p) || !InGroup(p)) continue;
         fol[nf++] = p;
     }
-    if(nf == 0) { g_inCarSince = 0; return; }
+    if(nf == 0) { g_inCarSince = 0; g_allowLeave = true; return; }
 
     if(!pVeh) {
-        g_inCarSince = 0;
+        g_inCarSince = 0; g_allowLeave = true;
         for(int i = 0; i < nf; ++i) {
             uint8_t* fv = Veh(fol[i]); if(!fv) continue;
             Track* tr = FindTrack(GetPedRef(fol[i]));
@@ -135,6 +145,7 @@ DECL_HOOKv(PlayerPed_ProcessControl, void* self)
         return;
     }
 
+    g_allowLeave = false;
     if(!g_inCarSince) g_inCarSince = now;
 
     float pPos[3]; GetPos(pVeh, pPos);
@@ -214,5 +225,6 @@ extern "C" void OnModLoad()
     SYM(DrivePtC, DrivePt_t, "_ZN24CTaskComplexDriveToPointC1EP8CVehicleRK7CVectorfiifi");
     SYM(AddTask, AddTask_t, "_ZN16CPedIntelligence26AddTaskPrimaryMaybeInGroupEP5CTaskb");
     SYM(SetTask, SetTask_t, "_ZN12CTaskManager7SetTaskEP5CTaskib");
+    HOOKSYM(LeaveCar_CreateFirstSubTask, h, "_ZN20CTaskComplexLeaveCar18CreateFirstSubTaskEP4CPed");
     HOOKSYM(PlayerPed_ProcessControl, h, "_ZN10CPlayerPed14ProcessControlEv");
-    }
+}
