@@ -2,360 +2,217 @@
 #include <mod/logger.h>
 #include <mod/config.h>
 #include <stdint.h>
-#include <stdio.h>
-#include <math.h>
 
-MYMODCFG(local.gangcar, GangCar, 1.0, user)
+MYMODCFG(local.squadcarsteal, SquadCarSteal, 1.0, user)
 
-// ===================== AJUSTES (edite aqui) =====================
-// ETAPA 1 = so detecta (seguidores a pe, carros por perto) e mostra mensagem
-// ETAPA 2 = + manda os seguidores entrarem em carros (o seu, ou roubar outros)
-// ETAPA 3 = + o carro roubado segue o seu carro
-#define STAGE             2
-#define SCAN_MS           1200
-#define GRACE_MS          2500
-#define STEAL_RADIUS      45.0f
-#define ORDER_TIMEOUT_MS  9000
-#define FOLLOW_RADIUS     12.0f
-#define MAX_FOLLOWERS     8
-#define MAX_CANDIDATES    16
-// ================================================================
+#define MAX_MEMBERS    7
+#define SCAN_MS        600
+#define WAIT_FULL_MS   2500
+#define ORDER_CD_MS    5000
+#define STEAL_RADIUS   45.0f
+#define FOLLOW_SPEED   32.0f
+#define DRIVE_STYLE    2
+#define MISSION_FOLLOW 14
 
-typedef int     (*GetPedRef_t)(void*);
-typedef uint8_t (*IsAlive_t)(void* ped);
-typedef uint8_t (*IsInPlayersGroup_t)(void* ped);
-typedef uint8_t (*CanBeDriven_t)(void* veh);
-typedef void    (*Help_t)(const char*, uint16_t*, bool, bool, bool, unsigned);
+typedef uint8_t (*Bool1_t)(void*);
+typedef int     (*GetRef_t)(void*);
 typedef void*   (*TaskNew_t)(unsigned);
-typedef void*   (*EnterDriver_t)(void* self, void* veh);
-typedef void*   (*EnterPassenger_t)(void* self, void* veh, int seat, bool carryOn);
-typedef void    (*AddTask_t)(void* intelligence, void* task, bool);
-typedef void    (*FollowCar_t)(void* car, void* target, float radius);
+typedef void*   (*EnterDrv_t)(void*, void*);
+typedef void*   (*EnterPas_t)(void*, void*, int, bool);
+typedef void*   (*LeaveCar_t)(void*, void*, int, int, bool, bool);
+typedef void*   (*DriveMis_t)(void*, void*, void*, int, int, float);
+typedef void    (*AddTask_t)(void*, void*, bool);
 
-static GetPedRef_t        GetPedRef;
-static IsAlive_t          IsAlive;
-static IsInPlayersGroup_t IsInPlayersGroup;
-static CanBeDriven_t      CanBeDriven;
-static Help_t             SetHelpMessage;
-static TaskNew_t          TaskNew;
-static EnterDriver_t      EnterDriverCtor;
-static EnterPassenger_t   EnterPassengerCtor;
-static AddTask_t          AddTaskPrimaryMaybeInGroup;
-static FollowCar_t        TellCarToFollowOtherCar;
-static uint32_t*          g_timeMs   = nullptr;
-static uint8_t**          g_pedPool  = nullptr;
-static uint8_t**          g_vehPool  = nullptr;
-static uint32_t           g_vtAuto   = 0;
+static Bool1_t IsAlive, InGroup;
+static GetRef_t GetPedRef, GetVehRef;
+static TaskNew_t TaskNew;
+static EnterDrv_t EnterDrvC;
+static EnterPas_t EnterPasC;
+static LeaveCar_t LeaveCarC;
+static DriveMis_t DriveMisC;
+static AddTask_t AddTask;
+static uint32_t *g_timeMs = nullptr, g_vtAuto = 0;
+static uint8_t **g_pedPool = nullptr, **g_vehPool = nullptr;
 
-static uint32_t g_lastScan   = 0;
-static uint32_t g_driveSince = 0;
-static uint32_t g_lastMsg    = 0;
-static void*    g_lastPlayer = nullptr;
+static void* g_lastPlayer = nullptr;
+static uint32_t g_lastScan = 0, g_inCarSince = 0;
 
-struct Rec
-{
-    bool     used;
-    int      handle;
-    uint32_t orderMs;
-    uint8_t* veh;
-    int      seat;
-    uint8_t* black[4];
-    int      nBlack;
-};
-static Rec g_rec[MAX_FOLLOWERS];
+struct Track { int pedRef, targetVehRef; uint32_t stealMs, followMs, leaveMs; };
+static Track g_tr[MAX_MEMBERS];
 
-static Rec* GetRec(int handle, bool create)
-{
-    for(int i = 0; i < MAX_FOLLOWERS; ++i) if(g_rec[i].used && g_rec[i].handle == handle) return &g_rec[i];
-    if(!create) return nullptr;
-    for(int i = 0; i < MAX_FOLLOWERS; ++i)
-        if(!g_rec[i].used)
-        {
-            g_rec[i].used = true; g_rec[i].handle = handle; g_rec[i].orderMs = 0;
-            g_rec[i].veh = nullptr; g_rec[i].seat = -1; g_rec[i].nBlack = 0;
-            return &g_rec[i];
-        }
-    return nullptr;
+static void GetPos(void* e, float* o) {
+    uint8_t* m = *(uint8_t**)((uint8_t*)e + 0x14);
+    const float* p = m ? (const float*)(m + 0x30) : (const float*)((uint8_t*)e + 4);
+    o[0] = p[0]; o[1] = p[1]; o[2] = p[2];
 }
-static bool Blacklisted(Rec* r, uint8_t* veh)
-{
-    for(int i = 0; i < r->nBlack; ++i) if(r->black[i] == veh) return true;
-    return false;
-}
+static inline void* Drv(uint8_t* v) { return *(void**)(v + 0x464); }
+static inline void* Pas(uint8_t* v, int i) { return *(void**)(v + 0x468 + 4*i); }
+static inline uint8_t* Veh(void* p) { return *(uint8_t**)((uint8_t*)p + 0x590); }
+static inline void* Intel(void* p) { return *(void**)((uint8_t*)p + 0x440); }
 
-static void Say(const char* txt)
-{
-    uint16_t wide[96];
-    int i = 0;
-    for(; txt[i] && i < 95; ++i) wide[i] = (uint16_t)(uint8_t)txt[i];
-    wide[i] = 0;
-    SetHelpMessage("GNGCR", wide, true, false, false, 3000);
-}
-
-static void GetPos(void* ent, float* out)
-{
-    uint8_t* e = (uint8_t*)ent;
-    uint8_t* m = *(uint8_t**)(e + 0x14);
-    const float* p = m ? (const float*)(m + 0x30) : (const float*)(e + 4);
-    out[0] = p[0]; out[1] = p[1]; out[2] = p[2];
-}
-
-static inline bool IsAuto(uint8_t* veh) { return *(uint32_t*)veh == g_vtAuto; }
-static inline void* DriverOf(uint8_t* veh) { return *(void**)(veh + 0x464); }
-static inline void* PassengerOf(uint8_t* veh, int i) { return *(void**)(veh + 0x468 + 4 * i); }
-
-struct Cand { uint8_t* veh; float d2; };
-
-#if STAGE >= 2
-static bool OrderDriver(uint8_t* ped, uint8_t* veh)
-{
-    void* intel = *(void**)(ped + 0x440);
-    if(!intel) return false;
-    void* t = TaskNew(0x80);
-    if(!t) return false;
-    EnterDriverCtor(t, veh);
-    AddTaskPrimaryMaybeInGroup(intel, t, false);
+static bool GiveTask(void* p, void* t) {
+    void* in = Intel(p);
+    if(!in || !t) return false;
+    AddTask(in, t, false);
     return true;
 }
-static bool OrderPassenger(uint8_t* ped, uint8_t* veh, int seat)
-{
-    void* intel = *(void**)(ped + 0x440);
-    if(!intel) return false;
-    void* t = TaskNew(0x80);
-    if(!t) return false;
-    EnterPassengerCtor(t, veh, seat, false);
-    AddTaskPrimaryMaybeInGroup(intel, t, false);
-    return true;
-}
-#endif
 
-static int FreeSeat(uint8_t* veh, uint32_t now)
-{
-    unsigned reserved = 0;
-    for(int i = 0; i < MAX_FOLLOWERS; ++i)
-        if(g_rec[i].used && g_rec[i].veh == veh && g_rec[i].seat >= 0 && now - g_rec[i].orderMs < ORDER_TIMEOUT_MS)
-            reserved |= 1u << g_rec[i].seat;
-    for(int s = 0; s < 3; ++s)
-    {
-        if(PassengerOf(veh, s)) continue;
-        if(reserved & (1u << s)) continue;
-        return s;
+static Track* FindTrack(int ref) {
+    for(int i = 0; i < MAX_MEMBERS; ++i) if(g_tr[i].pedRef == ref) return &g_tr[i];
+    for(int i = 0; i < MAX_MEMBERS; ++i) if(!g_tr[i].pedRef) {
+        g_tr[i] = {ref, 0, 0, 0, 0}; return &g_tr[i];
     }
-    return -1;
+    g_tr[0] = {ref, 0, 0, 0, 0};
+    return &g_tr[0];
 }
-static bool DriverReserved(uint8_t* veh, uint32_t now)
-{
-    for(int i = 0; i < MAX_FOLLOWERS; ++i)
-        if(g_rec[i].used && g_rec[i].veh == veh && g_rec[i].seat < 0 && now - g_rec[i].orderMs < ORDER_TIMEOUT_MS)
-            return true;
+
+static void ResetAll() {
+    g_inCarSince = 0;
+    for(int i = 0; i < MAX_MEMBERS; ++i) g_tr[i] = {0, 0, 0, 0, 0};
+}
+
+static bool IsReservedVeh(int vRef, uint32_t now) {
+    for(int i = 0; i < MAX_MEMBERS; ++i)
+        if(g_tr[i].pedRef && g_tr[i].targetVehRef == vRef && now - g_tr[i].stealMs < ORDER_CD_MS) return true;
     return false;
+}
+
+static uint8_t* FindNearestCarToSteal(const float* refPos, uint8_t* pVeh, uint32_t now) {
+    uint8_t* vp = g_vehPool ? *g_vehPool : nullptr;
+    if(!vp) return nullptr;
+    uint8_t* obj = *(uint8_t**)vp, *flg = *(uint8_t**)(vp + 4);
+    int sz = *(int*)(vp + 8);
+    if(!obj || !flg || sz <= 0) return nullptr;
+    if(sz > 110) sz = 110;
+
+    uint8_t* best = nullptr;
+    float bestD2 = STEAL_RADIUS * STEAL_RADIUS;
+    for(int i = 0; i < sz; ++i) {
+        if(flg[i] & 0x80) continue;
+        uint8_t* v = obj + (size_t)i * 0xA2C;
+        if(v == pVeh || *(uint32_t*)v != g_vtAuto) continue;
+        void* drv = Drv(v);
+        if(drv && (drv == g_lastPlayer || InGroup(drv))) continue;
+        if(IsReservedVeh(GetVehRef(v), now)) continue;
+        float q[3]; GetPos(v, q);
+        float dx = q[0] - refPos[0], dy = q[1] - refPos[1], dz = q[2] - refPos[2];
+        float d2 = dx*dx + dy*dy + dz*dz;
+        if(d2 < bestD2) { bestD2 = d2; best = v; }
+    }
+    return best;
 }
 
 DECL_HOOKv(PlayerPed_ProcessControl, void* self)
 {
     PlayerPed_ProcessControl(self);
-
     uint32_t now = *g_timeMs;
-    if(self != g_lastPlayer || now < g_lastScan)
-    {
-        g_lastPlayer = self; g_lastScan = now; g_driveSince = 0;
-        for(int i = 0; i < MAX_FOLLOWERS; ++i) g_rec[i].used = false;
-        return;
-    }
+    if(self != g_lastPlayer || now < g_lastScan) { g_lastPlayer = self; g_lastScan = now; ResetAll(); return; }
     if(now - g_lastScan < SCAN_MS) return;
     g_lastScan = now;
 
-    uint8_t* ped = (uint8_t*)self;
-    uint8_t* playerVeh = *(uint8_t**)(ped + 0x590);
-    if(!playerVeh || DriverOf(playerVeh) != self || !IsAuto(playerVeh))
-    {
-        g_driveSince = 0;
+    uint8_t* pVeh = Veh(self);
+    uint8_t* pp = g_pedPool ? *g_pedPool : nullptr;
+    if(!pp) return;
+    uint8_t* obj = *(uint8_t**)pp, *flg = *(uint8_t**)(pp + 4);
+    int sz = *(int*)(pp + 8);
+    if(!obj || !flg || sz <= 0) return;
+    if(sz > 140) sz = 140;
+
+    uint8_t* fol[MAX_MEMBERS];
+    int nf = 0;
+    for(int i = 0; i < sz && nf < MAX_MEMBERS; ++i) {
+        if(flg[i] & 0x80) continue;
+        uint8_t* p = obj + (size_t)i * 0x7CC;
+        if(p == self || !IsAlive(p) || !InGroup(p)) continue;
+        fol[nf++] = p;
+    }
+    if(nf == 0) { g_inCarSince = 0; return; }
+
+    // Jogador a pe: seguidores em outros carros saem para acompanhar a pe
+    if(!pVeh) {
+        g_inCarSince = 0;
+        for(int i = 0; i < nf; ++i) {
+            uint8_t* fv = Veh(fol[i]);
+            if(!fv) continue;
+            Track* tr = FindTrack(GetPedRef(fol[i]));
+            if(now - tr->leaveMs < ORDER_CD_MS) continue;
+            void* t = TaskNew(0x80);
+            if(t && (LeaveCarC(t, fv, 0, 0, true, false), GiveTask(fol[i], t))) tr->leaveMs = now;
+        }
         return;
     }
-    if(g_driveSince == 0) { g_driveSince = now; return; }
-    if(now - g_driveSince < GRACE_MS) return;
 
-    uint8_t* pool = g_pedPool ? *g_pedPool : nullptr;
-    uint8_t* vpool = g_vehPool ? *g_vehPool : nullptr;
-    if(!pool || !vpool) return;
-    uint8_t* pObjects = *(uint8_t**)(pool + 0);
-    uint8_t* pFlags   = *(uint8_t**)(pool + 4);
-    int pSize         = *(int*)(pool + 8);
-    uint8_t* vObjects = *(uint8_t**)(vpool + 0);
-    uint8_t* vFlags   = *(uint8_t**)(vpool + 4);
-    int vSize         = *(int*)(vpool + 8);
-    if(!pObjects || !pFlags || pSize <= 0 || !vObjects || !vFlags || vSize <= 0) return;
-    if(pSize > 140) pSize = 140;
-    if(vSize > 110) vSize = 110;
+    if(!g_inCarSince) g_inCarSince = now;
 
-    float me[3];
-    GetPos(self, me);
-
-    // 1) seguidores (membros do seu grupo)
-    uint8_t* fol[MAX_FOLLOWERS]; int nFol = 0;
-    int inPlayerCar = 0, inOtherCar = 0, onFoot = 0;
-    for(int i = 0; i < pSize && nFol < MAX_FOLLOWERS; ++i)
-    {
-        if(pFlags[i] & 0x80) continue;
-        uint8_t* p = pObjects + (size_t)i * 0x7CC;
-        if(p == ped) continue;
-        if(!IsAlive(p)) continue;
-        if(!IsInPlayersGroup(p)) continue;
-        fol[nFol++] = p;
-        uint8_t* pv = *(uint8_t**)(p + 0x590);
-        if(pv == playerVeh) ++inPlayerCar;
-        else if(pv) ++inOtherCar;
-        else ++onFoot;
-    }
-    for(int r = 0; r < MAX_FOLLOWERS; ++r)
-    {
-        if(!g_rec[r].used) continue;
-        bool still = false;
-        for(int k = 0; k < nFol; ++k) if(GetPedRef(fol[k]) == g_rec[r].handle) still = true;
-        if(!still) g_rec[r].used = false;
-    }
-
-    // 2) carros candidatos para roubar
-    Cand cand[MAX_CANDIDATES]; int nCand = 0;
-    for(int i = 0; i < vSize; ++i)
-    {
-        if(vFlags[i] & 0x80) continue;
-        uint8_t* v = vObjects + (size_t)i * 0xA2C;
-        if(v == playerVeh) continue;
-        if(!IsAuto(v)) continue;
-        if(!CanBeDriven(v)) continue;
-        float p[3]; GetPos(v, p);
-        float dx = p[0] - me[0], dy = p[1] - me[1], dz = p[2] - me[2];
-        float d2 = dx * dx + dy * dy + dz * dz;
-        if(d2 > STEAL_RADIUS * STEAL_RADIUS) continue;
-        int pos;
-        if(nCand < MAX_CANDIDATES) pos = nCand++;
-        else if(d2 < cand[MAX_CANDIDATES - 1].d2) pos = MAX_CANDIDATES - 1;
-        else continue;
-        while(pos > 0 && cand[pos - 1].d2 > d2) { cand[pos] = cand[pos - 1]; --pos; }
-        cand[pos].veh = v; cand[pos].d2 = d2;
-    }
-
-    char msg[96];
-#if STAGE == 1
-    if(onFoot > 0 && now - g_lastMsg > 3000)
-    {
-        snprintf(msg, sizeof(msg), "Seguidores: %d no carro, %d a pe, %d em outro. Carros perto: %d", inPlayerCar, onFoot, inOtherCar, nCand);
-        Say(msg);
-        g_lastMsg = now;
-    }
-#else
-    uint8_t* claimed[MAX_FOLLOWERS]; int nClaimed = 0;
-    for(int k = 0; k < nFol; ++k)
-    {
-        uint8_t* pv = *(uint8_t**)(fol[k] + 0x590);
-        if(pv && pv != playerVeh && DriverOf(pv) == fol[k] && nClaimed < MAX_FOLLOWERS) claimed[nClaimed++] = pv;
-    }
-    for(int r = 0; r < MAX_FOLLOWERS; ++r)
-        if(g_rec[r].used && g_rec[r].veh && g_rec[r].seat < 0 && now - g_rec[r].orderMs < ORDER_TIMEOUT_MS && nClaimed < MAX_FOLLOWERS)
-        {
-            bool dup = false;
-            for(int c = 0; c < nClaimed; ++c) if(claimed[c] == g_rec[r].veh) dup = true;
-            if(!dup) claimed[nClaimed++] = g_rec[r].veh;
+    // 1) Seguidores dirigindo carros roubados seguem o carro do jogador
+    uint8_t* stolenCars[MAX_MEMBERS];
+    int nStolen = 0;
+    for(int i = 0; i < nf; ++i) {
+        uint8_t* fv = Veh(fol[i]);
+        if(!fv || fv == pVeh || Drv(fv) != fol[i]) continue;
+        stolenCars[nStolen++] = fv;
+        Track* tr = FindTrack(GetPedRef(fol[i]));
+        if(now - tr->followMs >= 2500) {
+            void* t = TaskNew(0x90);
+            if(t && (DriveMisC(t, fv, pVeh, MISSION_FOLLOW, DRIVE_STYLE, FOLLOW_SPEED), GiveTask(fol[i], t)))
+                tr->followMs = now;
         }
-
-  #if STAGE >= 3
-    for(int c = 0; c < nClaimed; ++c)
-    {
-        void* drv = DriverOf(claimed[c]);
-        bool isFollower = false;
-        for(int k = 0; k < nFol; ++k) if(fol[k] == drv) isFollower = true;
-        if(isFollower) TellCarToFollowOtherCar(claimed[c], playerVeh, FOLLOW_RADIUS);
     }
-  #endif
 
-    // 3) quem esta a pe recebe uma ordem
-    int ordered = 0;
-    for(int k = 0; k < nFol; ++k)
-    {
-        uint8_t* f = fol[k];
-        if(*(uint8_t**)(f + 0x590)) continue;
-        Rec* rec = GetRec(GetPedRef(f), true);
-        if(!rec) continue;
-        if(rec->veh && now - rec->orderMs < ORDER_TIMEOUT_MS) continue;
-        if(rec->veh)
-        {
-            if(rec->nBlack < 4) rec->black[rec->nBlack++] = rec->veh;
-            rec->veh = nullptr;
-        }
+    // Espera o grupo tentar entrar no carro atual primeiro
+    if(now - g_inCarSince < WAIT_FULL_MS) return;
 
-        // a) no seu carro, se tiver banco livre
-        int seat = Blacklisted(rec, playerVeh) ? -1 : FreeSeat(playerVeh, now);
-        if(seat >= 0)
-        {
-            if(OrderPassenger(f, playerVeh, seat)) { rec->veh = playerVeh; rec->seat = seat; rec->orderMs = now; ++ordered; }
-            continue;
-        }
-        // b) num carro roubado por outro seguidor, se tiver banco
-        bool done = false;
-        for(int c = 0; c < nClaimed && !done; ++c)
-        {
-            uint8_t* cv = claimed[c];
-            if(Blacklisted(rec, cv)) continue;
-            int s = FreeSeat(cv, now);
-            if(s < 0) continue;
-            if(OrderPassenger(f, cv, s)) { rec->veh = cv; rec->seat = s; rec->orderMs = now; ++ordered; done = true; }
-        }
-        if(done) continue;
-        // c) rouba o carro livre mais perto
-        for(int c = 0; c < nCand && !done; ++c)
-        {
-            uint8_t* cv = cand[c].veh;
-            if(Blacklisted(rec, cv)) continue;
-            bool taken = false;
-            for(int q = 0; q < nClaimed; ++q) if(claimed[q] == cv) taken = true;
-            if(taken) continue;
-            if(DriverReserved(cv, now)) continue;
-            if(OrderDriver(f, cv))
-            {
-                rec->veh = cv; rec->seat = -1; rec->orderMs = now; ++ordered; done = true;
-                if(nClaimed < MAX_FOLLOWERS) claimed[nClaimed++] = cv;
+    // 2) Seguidores ainda a pe: tentam vaga em carro roubado ou roubam um novo carro
+    for(int i = 0; i < nf; ++i) {
+        if(Veh(fol[i])) continue;
+        Track* tr = FindTrack(GetPedRef(fol[i]));
+        if(now - tr->stealMs < ORDER_CD_MS) continue;
+
+        bool boarded = false;
+        for(int c = 0; c < nStolen && !boarded; ++c) {
+            for(int s = 0; s < 3; ++s) {
+                if(!Pas(stolenCars[c], s)) {
+                    void* t = TaskNew(0x80);
+                    if(t && (EnterPasC(t, stolenCars[c], s, false), GiveTask(fol[i], t))) {
+                        tr->stealMs = now;
+                        tr->targetVehRef = GetVehRef(stolenCars[c]);
+                        boarded = true;
+                        break;
+                    }
+                }
             }
         }
+        if(boarded) continue;
+
+        float fPos[3]; GetPos(fol[i], fPos);
+        uint8_t* car = FindNearestCarToSteal(fPos, pVeh, now);
+        if(!car) continue;
+        void* t = TaskNew(0x80);
+        if(t && (EnterDrvC(t, car), GiveTask(fol[i], t))) {
+            tr->stealMs = now;
+            tr->targetVehRef = GetVehRef(car);
+        }
     }
-    if(ordered > 0 && now - g_lastMsg > 3000)
-    {
-        snprintf(msg, sizeof(msg), "Gangue: %d seguidor(es) indo para carros.", ordered);
-        Say(msg);
-        g_lastMsg = now;
-    }
-#endif
 }
 
+#define SYM(v, t, n) if(!(v = (t)aml->GetSym(h, n))) return
 extern "C" void OnModLoad()
 {
-    void* h = aml->GetLibHandle("libGTASA.so");
-    if(!h) return;
-
-    GetPedRef        = (GetPedRef_t)aml->GetSym(h, "_ZN6CPools9GetPedRefEP4CPed");
-    IsAlive          = (IsAlive_t)aml->GetSym(h, "_ZNK4CPed7IsAliveEv");
-    IsInPlayersGroup = (IsInPlayersGroup_t)aml->GetSym(h, "_ZN10CPedGroups16IsInPlayersGroupEPK4CPed");
-    CanBeDriven      = (CanBeDriven_t)aml->GetSym(h, "_ZNK8CVehicle11CanBeDrivenEv");
-    SetHelpMessage   = (Help_t)aml->GetSym(h, "_ZN4CHud14SetHelpMessageEPKcPtbbbj");
-    g_timeMs         = (uint32_t*)aml->GetSym(h, "_ZN6CTimer22m_snTimeInMillisecondsE");
-    g_pedPool        = (uint8_t**)aml->GetSym(h, "_ZN6CPools11ms_pPedPoolE");
-    g_vehPool        = (uint8_t**)aml->GetSym(h, "_ZN6CPools15ms_pVehiclePoolE");
-    uint32_t vt      = (uint32_t)aml->GetSym(h, "_ZTV11CAutomobile");
-    void* pc         = (void*)aml->GetSym(h, "_ZN10CPlayerPed14ProcessControlEv");
-    if(vt) g_vtAuto = vt + 8;
-#if STAGE >= 2
-    TaskNew            = (TaskNew_t)aml->GetSym(h, "_ZN5CTasknwEj");
-    EnterDriverCtor    = (EnterDriver_t)aml->GetSym(h, "_ZN28CTaskComplexEnterCarAsDriverC1EP8CVehicle");
-    EnterPassengerCtor = (EnterPassenger_t)aml->GetSym(h, "_ZN31CTaskComplexEnterCarAsPassengerC1EP8CVehicleib");
-    AddTaskPrimaryMaybeInGroup = (AddTask_t)aml->GetSym(h, "_ZN16CPedIntelligence26AddTaskPrimaryMaybeInGroupEP5CTaskb");
-    if(!TaskNew || !EnterDriverCtor || !EnterPassengerCtor || !AddTaskPrimaryMaybeInGroup) return;
-#endif
-#if STAGE >= 3
-    TellCarToFollowOtherCar = (FollowCar_t)aml->GetSym(h, "_ZN6CCarAI23TellCarToFollowOtherCarEP8CVehicleS1_f");
-    if(!TellCarToFollowOtherCar) return;
-#endif
-    if(!GetPedRef || !IsAlive || !IsInPlayersGroup || !CanBeDriven || !SetHelpMessage || !g_timeMs ||
-       !g_pedPool || !g_vehPool || !g_vtAuto || !pc) return;
-
+    void* h = aml->GetLibHandle("libGTASA.so"); if(!h) return;
+    SYM(IsAlive, Bool1_t, "_ZNK4CPed7IsAliveEv");
+    SYM(InGroup, Bool1_t, "_ZN10CPedGroups16IsInPlayersGroupEPK4CPed");
+    SYM(GetPedRef, GetRef_t, "_ZN6CPools9GetPedRefEP4CPed");
+    SYM(GetVehRef, GetRef_t, "_ZN6CPools13GetVehicleRefEP8CVehicle");
+    SYM(g_timeMs, uint32_t*, "_ZN6CTimer22m_snTimeInMillisecondsE");
+    SYM(g_pedPool, uint8_t**, "_ZN6CPools11ms_pPedPoolE");
+    SYM(g_vehPool, uint8_t**, "_ZN6CPools15ms_pVehiclePoolE");
+    uint32_t vt = (uint32_t)aml->GetSym(h, "_ZTV11CAutomobile");
+    if(!vt) return; g_vtAuto = vt + 8;
+    SYM(TaskNew, TaskNew_t, "_ZN5CTasknwEj");
+    SYM(EnterDrvC, EnterDrv_t, "_ZN28CTaskComplexEnterCarAsDriverC1EP8CVehicle");
+    SYM(EnterPasC, EnterPas_t, "_ZN31CTaskComplexEnterCarAsPassengerC1EP8CVehicleib");
+    SYM(LeaveCarC, LeaveCar_t, "_ZN20CTaskComplexLeaveCarC1EP8CVehicleiibb");
+    SYM(DriveMisC, DriveMis_t, "_ZN27CTaskComplexCarDriveMissionC1EP8CVehicleP7CEntityiif");
+    SYM(AddTask, AddTask_t, "_ZN16CPedIntelligence26AddTaskPrimaryMaybeInGroupEP5CTaskb");
     HOOKSYM(PlayerPed_ProcessControl, h, "_ZN10CPlayerPed14ProcessControlEv");
 }
